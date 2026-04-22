@@ -1,11 +1,13 @@
 #[cfg(feature = "udpgw")]
 use crate::udpgw::UdpGwClient;
 use crate::{
+    bypass_route::DynamicBypassController,
     directions::{IncomingDataEvent, IncomingDirection, OutgoingDirection},
+    domain_rule::{ConnectionMode, DomainRuleMatcher},
     http::HttpManager,
     no_proxy::NoProxyManager,
     session_info::{IpProtocol, SessionInfo},
-    virtual_dns::VirtualDns,
+    virtual_dns::{ResolvedTarget, VirtualDns},
 };
 pub use clap::ValueEnum;
 use ipstack::{IpStackStream, IpStackTcpStream, IpStackUdpStream};
@@ -48,8 +50,10 @@ pub const FORCE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 mod android;
 mod args;
+mod bypass_route;
 mod directions;
 mod dns;
+mod domain_rule;
 mod dump_logger;
 mod error;
 mod general_api;
@@ -168,8 +172,16 @@ where
     let key = args.proxy.credentials.clone();
     let dns_addr = args.dns_addr;
     let ipv6_enabled = args.ipv6_enabled;
+    let routing_rules = DomainRuleMatcher::new(&args.direct_domain, &args.proxy_domain);
+    let bypass_controller = DynamicBypassController::new(args.setup && routing_rules.has_rules());
     let virtual_dns = if args.dns == ArgDns::Virtual {
-        Some(Arc::new(Mutex::new(VirtualDns::new(args.virtual_dns_pool))))
+        Some(Arc::new(Mutex::new(VirtualDns::new(
+            args.virtual_dns_pool,
+            dns_addr,
+            ipv6_enabled,
+            routing_rules.clone(),
+            bypass_controller.clone(),
+        ))))
     } else {
         None
     };
@@ -225,12 +237,13 @@ where
     let socket_queue = None;
 
     use socks5_impl::protocol::Version::{V4, V5};
-    let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
+    let proxy_mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
         ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr, V5, key)),
         ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr, V4, key)),
         ProxyType::Http => Arc::new(HttpManager::new(server_addr, key)),
         ProxyType::None => Arc::new(NoProxyManager::new()),
     };
+    let direct_mgr: Arc<dyn ProxyHandlerManager> = Arc::new(NoProxyManager::new());
 
     let mut ipstack_config = ipstack::IpStackConfig::default();
     ipstack_config.mtu(mtu)?;
@@ -262,6 +275,10 @@ where
         client
     });
 
+    if bypass_controller.is_enabled() {
+        bypass_controller.add_ip(dns_addr).await;
+    }
+
     let task_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -290,14 +307,15 @@ where
                 }
                 log::trace!("Session count {}", task_count.fetch_add(1, Relaxed).saturating_add(1));
                 let info = SessionInfo::new(tcp.local_addr(), tcp.peer_addr(), IpProtocol::Tcp);
-                let domain_name = if let Some(virtual_dns) = &virtual_dns {
+                let resolved_target = if let Some(virtual_dns) = &virtual_dns {
                     let mut virtual_dns = virtual_dns.lock().await;
                     virtual_dns.touch_ip(&tcp.peer_addr().ip());
-                    virtual_dns.resolve_ip(&tcp.peer_addr().ip()).cloned()
+                    virtual_dns.resolve_ip(&tcp.peer_addr().ip())
                 } else {
                     None
                 };
-                let proxy_handler = mgr.new_proxy_handler(info, domain_name, false).await?;
+                let (manager, domain_name) = choose_manager(&proxy_mgr, &direct_mgr, resolved_target, routing_rules.default_mode());
+                let proxy_handler = manager.new_proxy_handler(info, domain_name, false).await?;
                 let socket_queue = socket_queue.clone();
                 tokio::spawn(async move {
                     if let Err(err) = handle_tcp_session(tcp, proxy_handler, socket_queue).await {
@@ -323,7 +341,7 @@ where
                     }
                     if args.dns == ArgDns::OverTcp {
                         info.protocol = IpProtocol::Tcp;
-                        let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
+                        let proxy_handler = proxy_mgr.new_proxy_handler(info, None, false).await?;
                         let socket_queue = socket_queue.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, socket_queue, ipv6_enabled).await {
@@ -346,40 +364,56 @@ where
                     }
                     assert_eq!(args.dns, ArgDns::Direct);
                 }
-                let domain_name = if let Some(virtual_dns) = &virtual_dns {
+                let resolved_target = if let Some(virtual_dns) = &virtual_dns {
                     let mut virtual_dns = virtual_dns.lock().await;
                     virtual_dns.touch_ip(&udp.peer_addr().ip());
-                    virtual_dns.resolve_ip(&udp.peer_addr().ip()).cloned()
+                    virtual_dns.resolve_ip(&udp.peer_addr().ip())
                 } else {
                     None
                 };
+                let route_mode = resolved_target
+                    .as_ref()
+                    .map(|target| target.mode)
+                    .unwrap_or_else(|| routing_rules.default_mode());
+                let domain_name = resolved_target.and_then(|target| target.domain_name);
                 #[cfg(feature = "udpgw")]
-                if let Some(udpgw) = udpgw_client.clone() {
-                    let tcp_src = match udp.peer_addr() {
-                        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-                        SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
-                    };
-                    let tcpinfo = SessionInfo::new(tcp_src, udpgw.get_udpgw_server_addr(), IpProtocol::Tcp);
-                    let proxy_handler = mgr.new_proxy_handler(tcpinfo, None, false).await?;
-                    let queue = socket_queue.clone();
-                    tokio::spawn(async move {
-                        let dst = info.dst; // real UDP destination address
-                        let dst_addr = match domain_name {
-                            Some(ref d) => socks5_impl::protocol::Address::from((d.clone(), dst.port())),
-                            None => dst.into(),
+                if route_mode == ConnectionMode::Proxy {
+                    if let Some(udpgw) = udpgw_client.clone() {
+                        let tcp_src = match udp.peer_addr() {
+                            SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+                            SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
                         };
-                        if let Err(e) = handle_udp_gateway_session(udp, udpgw, &dst_addr, proxy_handler, queue, ipv6_enabled).await {
-                            log::info!("Ending {info} with \"{e}\"");
-                        }
-                        log::trace!("Session count {}", task_count.fetch_sub(1, Relaxed).saturating_sub(1));
-                    });
-                    continue;
+                        let tcpinfo = SessionInfo::new(tcp_src, udpgw.get_udpgw_server_addr(), IpProtocol::Tcp);
+                        let proxy_handler = proxy_mgr.new_proxy_handler(tcpinfo, None, false).await?;
+                        let queue = socket_queue.clone();
+                        tokio::spawn(async move {
+                            let dst = info.dst; // real UDP destination address
+                            let dst_addr = match domain_name {
+                                Some(ref d) => socks5_impl::protocol::Address::from((d.clone(), dst.port())),
+                                None => dst.into(),
+                            };
+                            if let Err(e) = handle_udp_gateway_session(udp, udpgw, &dst_addr, proxy_handler, queue, ipv6_enabled).await {
+                                log::info!("Ending {info} with \"{e}\"");
+                            }
+                            log::trace!("Session count {}", task_count.fetch_sub(1, Relaxed).saturating_sub(1));
+                        });
+                        continue;
+                    }
                 }
-                match mgr.new_proxy_handler(info, domain_name, true).await {
+                let manager: Arc<dyn ProxyHandlerManager> = if route_mode == ConnectionMode::Direct {
+                    direct_mgr.clone()
+                } else {
+                    proxy_mgr.clone()
+                };
+                match manager.new_proxy_handler(info, domain_name, true).await {
                     Ok(proxy_handler) => {
                         let socket_queue = socket_queue.clone();
                         tokio::spawn(async move {
-                            let ty = args.proxy.proxy_type;
+                            let ty = if route_mode == ConnectionMode::Direct {
+                                ProxyType::None
+                            } else {
+                                args.proxy.proxy_type
+                            };
                             if let Err(err) = handle_udp_associate_session(udp, ty, proxy_handler, socket_queue, ipv6_enabled).await {
                                 log::info!("Ending {info} with \"{err}\"");
                             }
@@ -402,6 +436,7 @@ where
             }
         }
     }
+    bypass_controller.cleanup().await;
     Ok(task_count.load(Relaxed))
 }
 
@@ -419,11 +454,36 @@ async fn handle_virtual_dns_session(mut udp: IpStackUdpStream, dns: Arc<Mutex<Vi
         if len == 0 {
             break;
         }
-        let (msg, qname, ip) = dns.lock().await.generate_query(&buf[..len])?;
-        udp.write_all(&msg).await?;
-        log::debug!("Virtual DNS query: {qname} -> {ip}");
+        let result = dns.lock().await.generate_query(&buf[..len]).await?;
+        udp.write_all(&result.response).await?;
+        log::debug!(
+            "Virtual DNS query: {} -> {:?} via {:?}",
+            result.domain,
+            result.resolved_ips,
+            result.mode
+        );
     }
     Ok(())
+}
+
+fn choose_manager(
+    proxy_mgr: &Arc<dyn ProxyHandlerManager>,
+    direct_mgr: &Arc<dyn ProxyHandlerManager>,
+    resolved_target: Option<ResolvedTarget>,
+    default_mode: ConnectionMode,
+) -> (Arc<dyn ProxyHandlerManager>, Option<String>) {
+    let target = resolved_target.unwrap_or(ResolvedTarget {
+        mode: default_mode,
+        domain_name: None,
+    });
+
+    let manager = if target.mode == ConnectionMode::Direct {
+        direct_mgr.clone()
+    } else {
+        proxy_mgr.clone()
+    };
+
+    (manager, target.domain_name)
 }
 
 async fn copy_and_record_traffic<R, W>(reader: &mut R, writer: &mut W, is_tx: bool) -> tokio::io::Result<u64>

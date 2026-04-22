@@ -98,6 +98,17 @@ pub struct Args {
     #[arg(long, value_name = "CIDR", default_value = "198.18.0.0/15")]
     pub virtual_dns_pool: IpCidr,
 
+    /// Domains that must be resolved directly and bypass the proxy.
+    /// Supports suffix matching, e.g. `--direct-domain example.com`
+    /// matches `example.com` and `api.example.com`.
+    #[arg(long, value_name = "DOMAIN")]
+    pub direct_domain: Vec<String>,
+
+    /// Domains that must stay on the proxy path.
+    /// Supports suffix matching, e.g. `--proxy-domain example.com`.
+    #[arg(long, value_name = "DOMAIN")]
+    pub proxy_domain: Vec<String>,
+
     /// IPs used in routing setup which should bypass the tunnel,
     /// in the form of IP or IP/CIDR. Multiple IPs can be specified,
     /// e.g. --bypass 3.4.5.0/24 --bypass 5.6.7.8
@@ -180,6 +191,8 @@ impl Default for Args {
             setup,
             dns: ArgDns::default(),
             dns_addr: "8.8.8.8".parse().unwrap(),
+            direct_domain: vec![],
+            proxy_domain: vec![],
             bypass: vec![],
             tcp_timeout: 600,
             udp_timeout: 10,

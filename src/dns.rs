@@ -50,6 +50,27 @@ pub fn extract_ipaddr_from_dns_message(message: &Message) -> Result<IpAddr, Stri
     Err(format!("{:?}", message.answers()))
 }
 
+pub fn extract_ipaddrs_with_ttl_from_dns_message(message: &Message) -> Result<Vec<(IpAddr, u32)>, String> {
+    if message.response_code() != ResponseCode::NoError {
+        return Err(format!("{:?}", message.response_code()));
+    }
+
+    let mut addrs = Vec::new();
+    for answer in message.answers() {
+        match answer.data() {
+            RData::A(addr) => addrs.push((IpAddr::V4((*addr).into()), answer.ttl())),
+            RData::AAAA(addr) => addrs.push((IpAddr::V6((*addr).into()), answer.ttl())),
+            _ => {}
+        }
+    }
+
+    if addrs.is_empty() {
+        Err(format!("{:?}", message.answers()))
+    } else {
+        Ok(addrs)
+    }
+}
+
 pub fn extract_domain_from_dns_message(message: &Message) -> Result<String, String> {
     let query = message.queries().first().ok_or("DnsRequest no query body")?;
     let name = query.name().to_string();

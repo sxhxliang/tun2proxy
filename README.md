@@ -22,6 +22,7 @@ A tunnel interface for HTTP and SOCKS proxies on Linux, Android, macOS, iOS and 
 - Native support for proxying DNS over TCP
 - UdpGW (UDP gateway) support for UDP over TCP, see the [wiki](https://github.com/tun2proxy/tun2proxy/wiki/UDP-gateway-feature) for more information
 - Session info embedding for per-app routing on Android (see below)
+- Domain-based proxy/direct routing with dual-mode DNS decisions
 
 ## Session Info for Per-App Routing (Android)
 
@@ -148,6 +149,60 @@ Depending on your use case, you may want to disable this feature using `--dns di
 In that case, you might need an additional tool like [dnsproxy](https://github.com/AdguardTeam/dnsproxy) that is
 configured to listen on a local UDP port and communicates with a third-party upstream DNS server via TCP.
 
+## Domain-Based Routing
+
+When `--dns virtual` is enabled, tun2proxy can decide per domain whether traffic should stay on the proxy path or go
+out directly through the physical network.
+
+- `--proxy-domain <DOMAIN>` keeps matching domains in fake-IP mode. The client receives a fake IP from
+  `--virtual-dns-pool`, and the outbound connection is still created through the configured proxy.
+- `--direct-domain <DOMAIN>` performs real upstream DNS resolution for matching domains and sends those connections
+  directly instead of through the proxy.
+- Matching is suffix-based. `example.com` matches both `example.com` and `api.example.com`.
+- If both rule sets match, `--direct-domain` wins.
+- If any `--proxy-domain` rules are configured, unmatched domains default to direct mode. Otherwise, unmatched domains
+  default to proxy mode.
+
+### How direct mode works
+
+For direct domains, tun2proxy forwards the DNS request to the upstream resolver configured by `--dns-addr`, then
+supplements missing `A`/`AAAA` lookups so it can learn the full set of real addresses. Each real IP is cached with its
+own DNS TTL, written into the dynamic bypass table, and later recognized as a direct destination when connections are
+created. This supports multi-IP and dual-stack records commonly used by CDNs and load balancers.
+
+When `--setup` is enabled, tun2proxy also installs temporary host routes for these real IPs:
+
+- Linux: dynamic `ip route` host entries
+- macOS: dynamic `route` host entries
+- Windows: dynamic `New-NetRoute` / `Remove-NetRoute` entries
+
+These dynamic bypass routes are removed when tun2proxy exits.
+
+### Examples
+
+Route a few internal domains directly and keep everything else on the proxy:
+
+```bash
+sudo ./target/release/tun2proxy-bin \
+  --setup \
+  --dns virtual \
+  --dns-addr 1.1.1.1 \
+  --direct-domain corp.example.com \
+  --direct-domain api.internal.example \
+  --proxy "socks5://127.0.0.1:1080"
+```
+
+Create a proxy-only allowlist and send all other domains directly:
+
+```bash
+sudo ./target/release/tun2proxy-bin \
+  --setup \
+  --dns virtual \
+  --proxy-domain openai.com \
+  --proxy-domain github.com \
+  --proxy "http://127.0.0.1:8080"
+```
+
 When you terminate this program and want to eliminate the impact caused by the above several commands,
 you can execute the following command. The routes will be automatically deleted with the tunnel device.
 ```shell
@@ -183,6 +238,8 @@ Options:
   -d, --dns <strategy>                     DNS handling strategy [default: direct] [possible values: virtual, over-tcp, direct]
       --dns-addr <IP>                      DNS resolver address [default: 8.8.8.8]
       --virtual-dns-pool <CIDR>            IP address pool to be used by virtual DNS in CIDR notation [default: 198.18.0.0/15]
+      --direct-domain <DOMAIN>             Domains that must be resolved directly and bypass the proxy. Suffix match.
+      --proxy-domain <DOMAIN>              Domains that must stay on the proxy path. Suffix match.
   -b, --bypass <IP/CIDR>                   IPs used in routing setup which should bypass the tunnel, in the form of IP or IP/CIDR.
                                            Multiple IPs can be specified, e.g. --bypass 3.4.5.0/24 --bypass 5.6.7.8
       --tcp-timeout <seconds>              TCP timeout in seconds [default: 600]
