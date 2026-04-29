@@ -9,6 +9,8 @@ use crate::{
     session_info::{IpProtocol, SessionInfo},
     virtual_dns::VirtualDns,
 };
+#[cfg(target_os = "macos")]
+use crate::outbound::load_macos_direct_context;
 pub use clap::ValueEnum;
 use ipstack::{IpStackStream, IpStackTcpStream, IpStackUdpStream};
 use proxy_handler::{ProxyHandler, ProxyHandlerManager};
@@ -330,30 +332,40 @@ where
     #[cfg(not(target_os = "linux"))]
     let socket_queue = None;
 
-    #[cfg(target_os = "windows")]
     let direct_factory = if rules.as_ref().is_some_and(RuleSet::has_direct_support) {
-        let context = load_windows_direct_context().ok_or("missing Windows direct outbound context")?;
-        log::info!(
-            "Direct outbound context: local={} gateway={} ifindex={}",
-            context.local_ipv4,
-            context.gateway,
-            context.interface_index
-        );
-        Some(Arc::new(DirectSocketFactory::new(context)))
+        #[cfg(target_os = "windows")]
+        {
+            let context = load_windows_direct_context().ok_or("missing Windows direct outbound context")?;
+            log::info!(
+                "Direct outbound context: local={} gateway={} ifindex={}",
+                context.local_ipv4,
+                context.gateway,
+                context.interface_index
+            );
+            Some(Arc::new(DirectSocketFactory::windows_bound(context)))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let context = load_macos_direct_context().ok_or("missing macOS direct outbound context")?;
+            log::info!(
+                "Direct outbound context: iface={} ifindex={}",
+                context.interface_name,
+                context.interface_index
+            );
+            Some(Arc::new(DirectSocketFactory::macos_bound(context)))
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            Some(Arc::new(DirectSocketFactory::system()))
+        }
     } else {
         None
     };
 
-    #[cfg(not(target_os = "windows"))]
-    let direct_factory: Option<Arc<DirectSocketFactory>> = None;
-
-    let direct_resolver = if rules
-        .as_ref()
-        .is_some_and(|rules| rules.has_direct_support() && args.dns == ArgDns::Virtual)
-    {
+    let direct_resolver = if rules.as_ref().is_some_and(|rules| rules.has_direct_support() && args.dns == ArgDns::Virtual) {
         let factory = direct_factory
             .clone()
-            .ok_or("direct DNS resolution requires a direct socket factory on this platform")?;
+            .ok_or("direct DNS resolution requires a direct socket factory")?;
         let mut upstreams = Vec::new();
         #[cfg(target_os = "windows")]
         if let Some(ctx) = load_windows_direct_context() {

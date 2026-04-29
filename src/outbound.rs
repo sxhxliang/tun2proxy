@@ -41,6 +41,18 @@ pub struct WindowsDirectContext {
 #[derive(Debug, Clone)]
 pub struct WindowsDirectContext;
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+pub struct MacosDirectContext {
+    pub interface_name: String,
+    pub interface_index: u32,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct MacosDirectContext;
+
 #[cfg(target_os = "windows")]
 static WINDOWS_DIRECT_CONTEXT: OnceLock<std::sync::Mutex<Option<WindowsDirectContext>>> = OnceLock::new();
 
@@ -69,59 +81,118 @@ pub fn load_windows_direct_context() -> Option<WindowsDirectContext> {
     None
 }
 
+#[cfg(target_os = "macos")]
+static MACOS_DIRECT_CONTEXT: OnceLock<std::sync::Mutex<Option<MacosDirectContext>>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn macos_context_slot() -> &'static std::sync::Mutex<Option<MacosDirectContext>> {
+    MACOS_DIRECT_CONTEXT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(target_os = "macos")]
+pub fn store_macos_direct_context(context: Option<MacosDirectContext>) {
+    if let Ok(mut slot) = macos_context_slot().lock() {
+        *slot = context;
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn load_macos_direct_context() -> Option<MacosDirectContext> {
+    macos_context_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn store_macos_direct_context(_context: Option<MacosDirectContext>) {}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn load_macos_direct_context() -> Option<MacosDirectContext> {
+    None
+}
+
 #[derive(Debug, Clone)]
-pub struct DirectSocketFactory {
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub enum DirectSocketFactory {
+    System,
     #[cfg(target_os = "windows")]
-    windows: WindowsDirectContext,
+    WindowsBound(WindowsDirectContext),
+    #[cfg(target_os = "macos")]
+    MacosBound(MacosDirectContext),
 }
 
 impl DirectSocketFactory {
-    #[cfg(target_os = "windows")]
-    pub fn new(windows: WindowsDirectContext) -> Self {
-        Self { windows }
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub fn system() -> Self {
+        Self::System
     }
 
-    #[cfg(not(target_os = "windows"))]
-    pub fn new(_windows: WindowsDirectContext) -> Self {
-        Self {}
+    #[cfg(target_os = "windows")]
+    pub fn windows_bound(windows: WindowsDirectContext) -> Self {
+        Self::WindowsBound(windows)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_bound(macos: MacosDirectContext) -> Self {
+        Self::MacosBound(macos)
     }
 
     pub async fn connect_tcp(&self, peer: SocketAddr) -> io::Result<TcpStream> {
-        #[cfg(target_os = "windows")]
-        {
-            if !peer.is_ipv4() {
-                return Err(io::Error::other("direct IPv6 is not supported on Windows yet"));
+        match self {
+            Self::System => TcpStream::connect(peer).await,
+            #[cfg(target_os = "windows")]
+            Self::WindowsBound(windows) => {
+                if !peer.is_ipv4() {
+                    return Err(io::Error::other("direct IPv6 is not supported on Windows yet"));
+                }
+                let socket = TcpSocket::new_v4()?;
+                set_windows_unicast_interface(&socket, windows.interface_index)?;
+                socket.bind(SocketAddr::new(windows.local_ipv4.into(), 0))?;
+                socket.connect(peer).await
             }
-            let socket = TcpSocket::new_v4()?;
-            set_windows_unicast_interface(&socket, self.windows.interface_index)?;
-            socket.bind(SocketAddr::new(self.windows.local_ipv4.into(), 0))?;
-            return socket.connect(peer).await;
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            TcpStream::connect(peer).await
+            #[cfg(target_os = "macos")]
+            Self::MacosBound(macos) => {
+                use std::os::fd::AsRawFd;
+                let stream = TcpStream::connect(peer).await?;
+                set_macos_bound_interface(stream.as_raw_fd(), peer, macos.interface_index)?;
+                Ok(stream)
+            }
         }
     }
 
     pub async fn connect_udp(&self, peer: SocketAddr) -> io::Result<UdpStream> {
-        #[cfg(target_os = "windows")]
-        {
-            if !peer.is_ipv4() {
-                return Err(io::Error::other("direct IPv6 is not supported on Windows yet"));
+        match self {
+            Self::System => UdpStream::connect(peer).await,
+            #[cfg(target_os = "windows")]
+            Self::WindowsBound(windows) => {
+                if !peer.is_ipv4() {
+                    return Err(io::Error::other("direct IPv6 is not supported on Windows yet"));
+                }
+
+                let std_socket = std::net::UdpSocket::bind(SocketAddr::new(windows.local_ipv4.into(), 0))?;
+                std_socket.set_nonblocking(true)?;
+                set_windows_unicast_interface(&std_socket, windows.interface_index)?;
+                std_socket.connect(peer)?;
+                let socket = UdpSocket::from_std(std_socket)?;
+                UdpStream::from_tokio(socket, peer).await
             }
-
-            let std_socket = std::net::UdpSocket::bind(SocketAddr::new(self.windows.local_ipv4.into(), 0))?;
-            std_socket.set_nonblocking(true)?;
-            set_windows_unicast_interface(&std_socket, self.windows.interface_index)?;
-            std_socket.connect(peer)?;
-            let socket = UdpSocket::from_std(std_socket)?;
-            return UdpStream::from_tokio(socket, peer).await;
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            UdpStream::connect(peer).await
+            #[cfg(target_os = "macos")]
+            Self::MacosBound(macos) => {
+                use std::os::fd::AsRawFd;
+                let std_socket = std::net::UdpSocket::bind(SocketAddr::new(
+                    if peer.is_ipv4() {
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                    },
+                    0,
+                ))?;
+                set_macos_bound_interface(std_socket.as_raw_fd(), peer, macos.interface_index)?;
+                std_socket.set_nonblocking(true)?;
+                std_socket.connect(peer)?;
+                let socket = UdpSocket::from_std(std_socket)?;
+                UdpStream::from_tokio(socket, peer).await
+            }
         }
     }
 }
@@ -279,6 +350,30 @@ fn parse_dns_response(data: &[u8]) -> Result<Vec<IpAddr>> {
     dns::extract_ipaddrs_from_dns_message(&message).map_err(Error::from)
 }
 
+#[cfg(target_os = "macos")]
+fn set_macos_bound_interface(fd: std::os::fd::RawFd, peer: SocketAddr, interface_index: u32) -> io::Result<()> {
+    use nix::libc;
+    let value = interface_index as libc::c_uint;
+    let (level, optname) = if peer.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    };
+    let ret = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            optname,
+            (&value as *const libc::c_uint).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn set_windows_unicast_interface<T: std::os::windows::io::AsRawSocket>(socket: &T, interface_index: u32) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, SOCKET_ERROR, setsockopt};
@@ -423,4 +518,45 @@ pub fn capture_windows_direct_context() -> io::Result<WindowsDirectContext> {
 #[cfg(not(target_os = "windows"))]
 pub fn capture_windows_direct_context() -> io::Result<WindowsDirectContext> {
     Err(io::Error::other("windows direct context is only available on Windows"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn capture_macos_direct_context() -> io::Result<MacosDirectContext> {
+    let output = std::process::Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(format!(
+            "failed to query macOS default route: {stderr}"
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let interface_name = stdout
+        .lines()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("interface:").map(|v| v.trim().to_string())
+        })
+        .ok_or_else(|| io::Error::other("failed to parse default route interface"))?;
+
+    use std::ffi::CString;
+    use nix::libc;
+    let c_name = CString::new(interface_name.clone())
+        .map_err(|_| io::Error::other("invalid interface name"))?;
+    let interface_index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    if interface_index == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(MacosDirectContext {
+        interface_name,
+        interface_index,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn capture_macos_direct_context() -> io::Result<MacosDirectContext> {
+    Err(io::Error::other("macos direct context is only available on macOS"))
 }

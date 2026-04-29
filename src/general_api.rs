@@ -3,6 +3,8 @@ use crate::{
     outbound::{capture_windows_direct_context, store_windows_direct_context},
     rules::RuleSet,
 };
+#[cfg(target_os = "macos")]
+use crate::outbound::{capture_macos_direct_context, store_macos_direct_context};
 use std::os::raw::{c_char, c_int, c_ushort};
 
 /// # Safety
@@ -125,6 +127,21 @@ pub async fn general_run_async(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        if parsed_rules.as_ref().is_some_and(RuleSet::has_direct_support) {
+            let context = capture_macos_direct_context()?;
+            log::info!(
+                "Captured original macOS outbound context: iface={} ifindex={}",
+                context.interface_name,
+                context.interface_index
+            );
+            store_macos_direct_context(Some(context));
+        } else {
+            store_macos_direct_context(None);
+        }
+    }
+
     let mut tun_config = tun::Configuration::default();
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -224,6 +241,8 @@ pub async fn general_run_async(
 
     #[cfg(target_os = "windows")]
     store_windows_direct_context(None);
+    #[cfg(target_os = "macos")]
+    store_macos_direct_context(None);
 
     match run_result {
         Ok(sessions) => {
