@@ -22,6 +22,11 @@ name = "udpgw-server"
 path = "src/bin/udpgw_server.rs"
 required-features = ["udpgw"]
 
+
+[[bin]]
+name = "simple-proxy"
+path = "src/bin/simple_proxy.rs"
+
 [features]
 default = ["udpgw"]
 udpgw = []
@@ -29,18 +34,28 @@ udpgw = []
 [dependencies]
 async-trait = "0.1.89"
 base64easy = "0.1.7"
+bytes = "1"
 chrono = "0.4.44"
 clap = { version = "4.6.1", features = ["derive", "wrap_help", "color"] }
 ctrlc2 = { version = "3.7.3", features = ["async", "termination"] }
 digest_auth = "0.3.1"
 dotenvy = "0.15.7"
 env_logger = "0.11.10"
+h2 = "0.4"
 hashlink = "0.11.0"
 hickory-proto = "0.26.0"
+http = "1"
+http-body-util = "0.1"
 httparse = "1.10.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "client", "client-legacy", "http1", "http2"] }
 ipstack = { version = "1.0.0" }
 log = { version = "0.4.29", features = ["std"] }
 percent-encoding = "2.3.2"
+rcgen = { version = "0.14.7", features = ["x509-parser"] }
+rustls = "0.23"
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
 serde = { version = "1.0.228", features = ["derive"] }
 shlex = "1.3.0"
 socks5-impl = { version = "0.8.2", default-features = false, features = [
@@ -48,13 +63,16 @@ socks5-impl = { version = "0.8.2", default-features = false, features = [
     "serde",
 ] }
 thiserror = "2.0.18"
+time = "0.3"
 tokio = { version = "1.52.1", features = ["full"] }
+tokio-rustls = "0.26.4"
 tokio-util = "0.7.18"
 tproxy-config = { version = "^7.0.7", default-features = false }
 tun = { version = "0.8.7", features = ["async"] }
 udp-stream = { version = "0.0.12", default-features = false }
 unicase = "2.9.0"
 url = "2.5.8"
+webpki-roots = "1.0.7"
 
 [target.'cfg(target_os="android")'.dependencies]
 android_logger = "0.15.1"

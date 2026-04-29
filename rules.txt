@@ -1,11 +1,7 @@
-# 精确域名                                                                                                                                   
-proxy domain:google.com.hk                                                                                                                   
-direct domain:baidu.com                                                                                                                      
-                                                                                                                                            
-# 子域名也要一起匹配时，用 domain-suffix                                                                                                     
-proxy domain-suffix:google.com.hk                                                                                                            
-direct domain-suffix:baidu.com                                                                                                               
-                                                                                                                                        
-# 也支持 IP/CIDR                                                                                                                             
-# proxy cidr:8.8.8.0/24
-# direct cidr:220.181.0.0/16 
+# 精确域名   
+proxy domain:api.openai.com
+direct domain:api.moonshot.cn
+
+# 子域名也要一起匹配时，用 domain-suffix 
+direct domain-suffix:moonshot.cn
+proxy domain-suffix:openai.com
