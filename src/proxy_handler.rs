@@ -28,5 +28,6 @@ pub(crate) trait ProxyHandlerManager: Send + Sync {
         info: SessionInfo,
         domain_name: Option<String>,
         udp_associate: bool,
+        connect_addr: Option<SocketAddr>,
     ) -> std::io::Result<Arc<Mutex<dyn ProxyHandler>>>;
 }

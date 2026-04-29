@@ -412,6 +412,7 @@ impl ProxyHandlerManager for HttpManager {
         info: SessionInfo,
         domain_name: Option<String>,
         _udp_associate: bool,
+        _connect_addr: Option<SocketAddr>,
     ) -> std::io::Result<Arc<Mutex<dyn ProxyHandler>>> {
         if info.protocol != IpProtocol::Tcp {
             return Err(Error::from("Protocol not supported by HTTP proxy").into());

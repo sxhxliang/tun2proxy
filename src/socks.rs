@@ -355,6 +355,7 @@ impl ProxyHandlerManager for SocksProxyManager {
         info: SessionInfo,
         domain_name: Option<String>,
         udp_associate: bool,
+        _connect_addr: Option<SocketAddr>,
     ) -> std::io::Result<Arc<Mutex<dyn ProxyHandler>>> {
         use socks5_impl::protocol::Command::{Connect, UdpAssociate};
         let command = if udp_associate { UdpAssociate } else { Connect };

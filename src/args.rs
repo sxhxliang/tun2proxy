@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, Result, rules::RuleAction};
 use socks5_impl::protocol::UserKey;
 use tproxy_config::IpCidr;
 
@@ -104,6 +104,15 @@ pub struct Args {
     #[arg(short, long, value_name = "IP/CIDR")]
     pub bypass: Vec<IpCidr>,
 
+    /// Rule file for split routing, one rule per line.
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+
+    /// Default action for traffic that does not match any split rule.
+    #[arg(long, value_name = "action", value_enum, default_value = "direct")]
+    pub default_action: RuleAction,
+
     /// TCP timeout in seconds
     #[arg(long, value_name = "seconds", default_value = "600")]
     pub tcp_timeout: u64,
@@ -181,6 +190,8 @@ impl Default for Args {
             dns: ArgDns::default(),
             dns_addr: "8.8.8.8".parse().unwrap(),
             bypass: vec![],
+            rules: None,
+            default_action: RuleAction::Direct,
             tcp_timeout: 600,
             udp_timeout: 10,
             verbosity: ArgVerbosity::Info,

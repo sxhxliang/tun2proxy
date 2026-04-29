@@ -4,6 +4,8 @@ use crate::{
     directions::{IncomingDataEvent, IncomingDirection, OutgoingDirection},
     http::HttpManager,
     no_proxy::NoProxyManager,
+    outbound::{ConnectMode, DirectDnsResolver, DirectSocketFactory, load_windows_direct_context},
+    rules::{RouteDecision, RuleAction, RuleSet},
     session_info::{IpProtocol, SessionInfo},
     virtual_dns::VirtualDns,
 };
@@ -51,7 +53,9 @@ mod error;
 mod general_api;
 mod http;
 mod no_proxy;
+mod outbound;
 mod proxy_handler;
+mod rules;
 mod session_info;
 pub mod socket_transfer;
 mod socks;
@@ -102,6 +106,14 @@ struct SocketQueue {
     udp_v6: Mutex<Receiver<UdpSocket>>,
 }
 
+#[derive(Debug, Clone)]
+struct SessionRoute {
+    action: RuleAction,
+    reason: String,
+    connect_addr: Option<SocketAddr>,
+    connect_mode: ConnectMode,
+}
+
 impl SocketQueue {
     async fn recv_tcp(&self, domain: SocketDomain) -> Result<TcpSocket, std::io::Error> {
         match domain {
@@ -127,22 +139,110 @@ impl SocketQueue {
     }
 }
 
-async fn create_tcp_stream(socket_queue: &Option<Arc<SocketQueue>>, peer: SocketAddr) -> std::io::Result<TcpStream> {
-    match &socket_queue {
-        None => TcpStream::connect(peer).await,
-        Some(queue) => queue.recv_tcp(peer.ip().into()).await?.connect(peer).await,
+async fn create_tcp_stream(
+    socket_queue: &Option<Arc<SocketQueue>>,
+    peer: SocketAddr,
+    connect_mode: ConnectMode,
+    direct_factory: Option<&DirectSocketFactory>,
+) -> std::io::Result<TcpStream> {
+    match connect_mode {
+        ConnectMode::Direct => {
+            direct_factory
+                .ok_or_else(|| std::io::Error::other("direct TCP requested without a socket factory"))?
+                .connect_tcp(peer)
+                .await
+        }
+        ConnectMode::System => match &socket_queue {
+            None => TcpStream::connect(peer).await,
+            Some(queue) => queue.recv_tcp(peer.ip().into()).await?.connect(peer).await,
+        },
     }
 }
 
-async fn create_udp_stream(socket_queue: &Option<Arc<SocketQueue>>, peer: SocketAddr) -> std::io::Result<UdpStream> {
-    match &socket_queue {
-        None => UdpStream::connect(peer).await,
-        Some(queue) => {
-            let socket = queue.recv_udp(peer.ip().into()).await?;
-            socket.connect(peer).await?;
-            UdpStream::from_tokio(socket, peer).await
+async fn create_udp_stream(
+    socket_queue: &Option<Arc<SocketQueue>>,
+    peer: SocketAddr,
+    connect_mode: ConnectMode,
+    direct_factory: Option<&DirectSocketFactory>,
+) -> std::io::Result<UdpStream> {
+    match connect_mode {
+        ConnectMode::Direct => {
+            direct_factory
+                .ok_or_else(|| std::io::Error::other("direct UDP requested without a socket factory"))?
+                .connect_udp(peer)
+                .await
+        }
+        ConnectMode::System => match &socket_queue {
+            None => UdpStream::connect(peer).await,
+            Some(queue) => {
+                let socket = queue.recv_udp(peer.ip().into()).await?;
+                socket.connect(peer).await?;
+                UdpStream::from_tokio(socket, peer).await
+            }
+        },
+    }
+}
+
+fn decide_route(rules: Option<&RuleSet>, proxy_type: ProxyType, info: SessionInfo, domain_name: Option<&str>) -> RouteDecision {
+    match rules {
+        Some(rules) => rules.decide(info.dst.ip(), domain_name),
+        None => {
+            let action = if proxy_type == ProxyType::None {
+                RuleAction::Direct
+            } else {
+                RuleAction::Proxy
+            };
+            RouteDecision {
+                action,
+                reason: format!("global:{action}"),
+            }
         }
     }
+}
+
+async fn build_session_route(
+    rules: Option<&RuleSet>,
+    proxy_type: ProxyType,
+    info: SessionInfo,
+    domain_name: Option<&str>,
+    virtual_dns_pool: &tproxy_config::IpCidr,
+    direct_resolver: Option<&DirectDnsResolver>,
+) -> crate::Result<SessionRoute> {
+    let decision = decide_route(rules, proxy_type, info, domain_name);
+
+    if rules.is_none() && proxy_type == ProxyType::None {
+        return Ok(SessionRoute {
+            action: RuleAction::Direct,
+            reason: decision.reason,
+            connect_addr: Some(info.dst),
+            connect_mode: ConnectMode::System,
+        });
+    }
+
+    if decision.action == RuleAction::Proxy {
+        return Ok(SessionRoute {
+            action: RuleAction::Proxy,
+            reason: decision.reason,
+            connect_addr: None,
+            connect_mode: ConnectMode::System,
+        });
+    }
+
+    let connect_addr = if virtual_dns_pool.contains(&info.dst.ip()) {
+        let domain_name = domain_name.ok_or("missing domain name for direct virtual-dns session")?;
+        let resolver = direct_resolver.ok_or("direct DNS resolver is not available for virtual-dns direct traffic")?;
+        let ip = resolver.resolve_ipv4(domain_name).await?;
+        SocketAddr::new(ip, info.dst.port())
+    } else {
+        info.dst
+    };
+
+    Ok(SessionRoute {
+        action: RuleAction::Direct,
+        reason: decision.reason,
+        connect_addr: Some(connect_addr),
+        connect_mode: ConnectMode::Direct,
+    })
 }
 
 /// Run the proxy server
@@ -159,6 +259,16 @@ where
 {
     log::info!("{} {} starting...", env!("CARGO_PKG_NAME"), version_info!());
     log::info!("Proxy {} server: {}", args.proxy.proxy_type, args.proxy.addr);
+
+    let rules = match args.rules.as_deref() {
+        Some(path) => {
+            let rules = RuleSet::from_file(path, args.default_action)?;
+            rules.validate(&args)?;
+            log::info!("Loaded split-routing rules from {} ({})", path, rules.summary());
+            Some(rules)
+        }
+        None => None,
+    };
 
     let server_addr = args.proxy.addr;
     let key = args.proxy.credentials.clone();
@@ -220,13 +330,49 @@ where
     #[cfg(not(target_os = "linux"))]
     let socket_queue = None;
 
+    #[cfg(target_os = "windows")]
+    let direct_factory = if rules.as_ref().is_some_and(RuleSet::has_direct_support) {
+        let context = load_windows_direct_context().ok_or("missing Windows direct outbound context")?;
+        log::info!(
+            "Direct outbound context: local={} gateway={} ifindex={}",
+            context.local_ipv4,
+            context.gateway,
+            context.interface_index
+        );
+        Some(Arc::new(DirectSocketFactory::new(context)))
+    } else {
+        None
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let direct_factory: Option<Arc<DirectSocketFactory>> = None;
+
+    let direct_resolver = if rules
+        .as_ref()
+        .is_some_and(|rules| rules.has_direct_support() && args.dns == ArgDns::Virtual)
+    {
+        let factory = direct_factory
+            .clone()
+            .ok_or("direct DNS resolution requires a direct socket factory on this platform")?;
+        let mut upstreams = Vec::new();
+        #[cfg(target_os = "windows")]
+        if let Some(ctx) = load_windows_direct_context() {
+            upstreams.extend(ctx.dns_servers);
+        }
+        upstreams.push(dns_addr);
+        Some(Arc::new(DirectDnsResolver::new(factory.as_ref().clone(), upstreams)?))
+    } else {
+        None
+    };
+
     use socks5_impl::protocol::Version::{V4, V5};
-    let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
+    let proxy_mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
         ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr, V5, key)),
         ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr, V4, key)),
         ProxyType::Http => Arc::new(HttpManager::new(server_addr, key)),
         ProxyType::None => Arc::new(NoProxyManager::new()),
     };
+    let direct_mgr: Arc<dyn ProxyHandlerManager> = Arc::new(NoProxyManager::new());
 
     let mut ipstack_config = ipstack::IpStackConfig::default();
     ipstack_config.mtu(mtu)?;
@@ -264,6 +410,8 @@ where
     loop {
         let task_count = task_count.clone();
         let virtual_dns = virtual_dns.clone();
+        let direct_factory = direct_factory.clone();
+        let direct_resolver = direct_resolver.clone();
         let ip_stack_stream = tokio::select! {
             _ = shutdown_token.cancelled() => {
                 log::info!("Shutdown received");
@@ -293,10 +441,35 @@ where
                 } else {
                     None
                 };
-                let proxy_handler = mgr.new_proxy_handler(info, domain_name, false).await?;
+                let session_route = build_session_route(
+                    rules.as_ref(),
+                    args.proxy.proxy_type,
+                    info,
+                    domain_name.as_deref(),
+                    &args.virtual_dns_pool,
+                    direct_resolver.as_deref(),
+                )
+                .await?;
+                log::info!(
+                    "{} route action={} rule={} connect_addr={:?}",
+                    info,
+                    session_route.action,
+                    session_route.reason,
+                    session_route.connect_addr
+                );
+                let handler_mgr = if session_route.action == RuleAction::Direct {
+                    direct_mgr.clone()
+                } else {
+                    proxy_mgr.clone()
+                };
+                let proxy_handler = handler_mgr
+                    .new_proxy_handler(info, domain_name, false, session_route.connect_addr)
+                    .await?;
                 let socket_queue = socket_queue.clone();
+                let direct_factory_for_task = direct_factory.clone();
+                let connect_mode = session_route.connect_mode;
                 tokio::spawn(async move {
-                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, socket_queue).await {
+                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, socket_queue, connect_mode, direct_factory_for_task).await {
                         log::error!("{info} error \"{err}\"");
                     }
                     log::trace!("Session count {}", task_count.fetch_sub(1, Relaxed).saturating_sub(1));
@@ -319,7 +492,7 @@ where
                     }
                     if args.dns == ArgDns::OverTcp {
                         info.protocol = IpProtocol::Tcp;
-                        let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
+                        let proxy_handler = proxy_mgr.new_proxy_handler(info, None, false, None).await?;
                         let socket_queue = socket_queue.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, socket_queue, ipv6_enabled).await {
@@ -349,6 +522,37 @@ where
                 } else {
                     None
                 };
+                let session_route = build_session_route(
+                    rules.as_ref(),
+                    args.proxy.proxy_type,
+                    info,
+                    domain_name.as_deref(),
+                    &args.virtual_dns_pool,
+                    direct_resolver.as_deref(),
+                )
+                .await?;
+                log::info!(
+                    "{} route action={} rule={} connect_addr={:?}",
+                    info,
+                    session_route.action,
+                    session_route.reason,
+                    session_route.connect_addr
+                );
+                if session_route.action == RuleAction::Direct {
+                    let socket_queue = socket_queue.clone();
+                    let direct_factory_for_task = direct_factory.clone();
+                    let connect_addr = session_route.connect_addr.ok_or("missing direct UDP target")?;
+                    let connect_mode = session_route.connect_mode;
+                    tokio::spawn(async move {
+                        if let Err(err) =
+                            handle_udp_direct_session(udp, info, connect_addr, socket_queue, connect_mode, direct_factory_for_task).await
+                        {
+                            log::info!("Ending {info} with \"{err}\"");
+                        }
+                        log::trace!("Session count {}", task_count.fetch_sub(1, Relaxed).saturating_sub(1));
+                    });
+                    continue;
+                }
                 #[cfg(feature = "udpgw")]
                 if let Some(udpgw) = udpgw_client.clone() {
                     let tcp_src = match udp.peer_addr() {
@@ -356,7 +560,7 @@ where
                         SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
                     };
                     let tcpinfo = SessionInfo::new(tcp_src, udpgw.get_udpgw_server_addr(), IpProtocol::Tcp);
-                    let proxy_handler = mgr.new_proxy_handler(tcpinfo, None, false).await?;
+                    let proxy_handler = proxy_mgr.new_proxy_handler(tcpinfo, None, false, None).await?;
                     let queue = socket_queue.clone();
                     tokio::spawn(async move {
                         let dst = info.dst; // real UDP destination address
@@ -371,7 +575,7 @@ where
                     });
                     continue;
                 }
-                match mgr.new_proxy_handler(info, domain_name, true).await {
+                match proxy_mgr.new_proxy_handler(info, domain_name, true, None).await {
                     Ok(proxy_handler) => {
                         let socket_queue = socket_queue.clone();
                         tokio::spawn(async move {
@@ -449,6 +653,8 @@ async fn handle_tcp_session(
     mut tcp_stack: IpStackTcpStream,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
     socket_queue: Option<Arc<SocketQueue>>,
+    connect_mode: ConnectMode,
+    direct_factory: Option<Arc<DirectSocketFactory>>,
 ) -> crate::Result<()> {
     let (session_info, server_addr) = {
         let handler = proxy_handler.lock().await;
@@ -456,7 +662,7 @@ async fn handle_tcp_session(
         (handler.get_session_info(), handler.get_server_addr())
     };
 
-    let mut server = create_tcp_stream(&socket_queue, server_addr).await?;
+    let mut server = create_tcp_stream(&socket_queue, server_addr, connect_mode, direct_factory.as_deref()).await?;
 
     log::info!("Beginning {session_info}");
 
@@ -489,6 +695,45 @@ async fn handle_tcp_session(
     Ok(())
 }
 
+async fn handle_udp_direct_session(
+    mut udp_stack: IpStackUdpStream,
+    session_info: SessionInfo,
+    connect_addr: SocketAddr,
+    socket_queue: Option<Arc<SocketQueue>>,
+    connect_mode: ConnectMode,
+    direct_factory: Option<Arc<DirectSocketFactory>>,
+) -> crate::Result<()> {
+    let mut udp_server = create_udp_stream(&socket_queue, connect_addr, connect_mode, direct_factory.as_deref()).await?;
+
+    log::info!("Beginning {session_info} direct -> {connect_addr}");
+
+    let mut buf1 = [0_u8; 4096];
+    let mut buf2 = [0_u8; 4096];
+    loop {
+        tokio::select! {
+            len = udp_stack.read(&mut buf1) => {
+                let len = len?;
+                if len == 0 {
+                    break;
+                }
+                crate::traffic_status::traffic_status_update(len, 0)?;
+                udp_server.write_all(&buf1[..len]).await?;
+            }
+            len = udp_server.read(&mut buf2) => {
+                let len = len?;
+                if len == 0 {
+                    break;
+                }
+                crate::traffic_status::traffic_status_update(0, len)?;
+                udp_stack.write_all(&buf2[..len]).await?;
+            }
+        }
+    }
+
+    log::info!("Ending {session_info} direct -> {connect_addr}");
+    Ok(())
+}
+
 #[cfg(feature = "udpgw")]
 async fn handle_udp_gateway_session(
     mut udp_stack: IpStackUdpStream,
@@ -512,7 +757,7 @@ async fn handle_udp_gateway_session(
                 }
             }
             None => {
-                let mut tcp_server_stream = create_tcp_stream(&socket_queue, proxy_server_addr).await?;
+                let mut tcp_server_stream = create_tcp_stream(&socket_queue, proxy_server_addr, ConnectMode::System, None).await?;
                 if let Err(e) = handle_proxy_session(&mut tcp_server_stream, proxy_handler).await {
                     return Err(format!("udpgw connection error: {e}").into());
                 }
@@ -637,13 +882,13 @@ async fn handle_udp_associate_session(
     let (_server, udp_addr) = match udp_addr {
         Some(udp_addr) => (None, udp_addr),
         None => {
-            let mut server = create_tcp_stream(&socket_queue, server_addr).await?;
+            let mut server = create_tcp_stream(&socket_queue, server_addr, ConnectMode::System, None).await?;
             let udp_addr = handle_proxy_session(&mut server, proxy_handler).await?;
             (Some(server), udp_addr.ok_or("udp associate failed")?)
         }
     };
 
-    let mut udp_server = create_udp_stream(&socket_queue, udp_addr).await?;
+    let mut udp_server = create_udp_stream(&socket_queue, udp_addr, ConnectMode::System, None).await?;
 
     let mut buf1 = [0_u8; 4096];
     let mut buf2 = [0_u8; 4096];
@@ -724,7 +969,7 @@ async fn handle_dns_over_tcp_session(
         (handler.get_session_info(), handler.get_server_addr())
     };
 
-    let mut server = create_tcp_stream(&socket_queue, server_addr).await?;
+    let mut server = create_tcp_stream(&socket_queue, server_addr, ConnectMode::System, None).await?;
 
     log::info!("Beginning {session_info}");
 

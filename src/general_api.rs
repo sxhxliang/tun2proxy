@@ -1,4 +1,8 @@
-use crate::Args;
+use crate::{
+    Args,
+    outbound::{capture_windows_direct_context, store_windows_direct_context},
+    rules::RuleSet,
+};
 use std::os::raw::{c_char, c_int, c_ushort};
 
 /// # Safety
@@ -96,6 +100,31 @@ pub async fn general_run_async(
     _packet_information: bool,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<usize> {
+    let parsed_rules = match args.rules.as_deref() {
+        Some(path) => {
+            let rules = RuleSet::from_file(path, args.default_action).map_err(std::io::Error::from)?;
+            rules.validate(&args).map_err(std::io::Error::from)?;
+            Some(rules)
+        }
+        None => None,
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        if parsed_rules.as_ref().is_some_and(RuleSet::has_direct_support) {
+            let context = capture_windows_direct_context()?;
+            log::info!(
+                "Captured original Windows outbound context: local={} gateway={} ifindex={}",
+                context.local_ipv4,
+                context.gateway,
+                context.interface_index
+            );
+            store_windows_direct_context(Some(context));
+        } else {
+            store_windows_direct_context(None);
+        }
+    }
+
     let mut tun_config = tun::Configuration::default();
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -188,10 +217,18 @@ pub async fn general_run_async(
 
     let join_handle = tokio::spawn(crate::run(device, tun_mtu, args.clone(), shutdown_token.clone()));
 
-    match join_handle.await? {
+    let run_result = join_handle.await?;
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    let cleanup_result = tproxy_config::tproxy_remove(restore).await;
+
+    #[cfg(target_os = "windows")]
+    store_windows_direct_context(None);
+
+    match run_result {
         Ok(sessions) => {
             #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-            tproxy_config::tproxy_remove(restore).await?;
+            cleanup_result?;
 
             let max_sessions = args.max_sessions;
             if args.exit_on_fatal_error && sessions >= max_sessions {
@@ -200,7 +237,13 @@ pub async fn general_run_async(
             }
             Ok(sessions)
         }
-        Err(err) => Err(std::io::Error::from(err)),
+        Err(err) => {
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            if let Err(cleanup_err) = cleanup_result {
+                log::warn!("failed to remove tproxy setup after error: {cleanup_err}");
+            }
+            Err(std::io::Error::from(err))
+        }
     }
 }
 

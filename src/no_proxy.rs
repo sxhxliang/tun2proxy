@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 
 struct NoProxyHandler {
     info: SessionInfo,
+    connect_addr: SocketAddr,
     domain_name: Option<String>,
     client_outbuf: VecDeque<u8>,
     server_outbuf: VecDeque<u8>,
@@ -17,7 +18,7 @@ struct NoProxyHandler {
 #[async_trait::async_trait]
 impl ProxyHandler for NoProxyHandler {
     fn get_server_addr(&self) -> SocketAddr {
-        self.info.dst
+        self.connect_addr
     }
 
     fn get_session_info(&self) -> SessionInfo {
@@ -76,7 +77,7 @@ impl ProxyHandler for NoProxyHandler {
     }
 
     fn get_udp_associate(&self) -> Option<SocketAddr> {
-        self.udp_associate.then_some(self.info.dst)
+        self.udp_associate.then_some(self.connect_addr)
     }
 }
 
@@ -89,9 +90,11 @@ impl ProxyHandlerManager for NoProxyManager {
         info: SessionInfo,
         domain_name: Option<String>,
         udp_associate: bool,
+        connect_addr: Option<SocketAddr>,
     ) -> std::io::Result<Arc<Mutex<dyn ProxyHandler>>> {
         Ok(Arc::new(Mutex::new(NoProxyHandler {
             info,
+            connect_addr: connect_addr.unwrap_or(info.dst),
             domain_name,
             client_outbuf: VecDeque::default(),
             server_outbuf: VecDeque::default(),
