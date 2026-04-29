@@ -29,6 +29,7 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
 };
+use serde::Deserialize;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite},
@@ -89,6 +90,10 @@ struct SimpleProxyArgs {
     /// Verbosity level
     #[arg(short, long, value_name = "level", value_enum, default_value = "info")]
     verbosity: ArgVerbosity,
+
+    /// YAML file used to configure host rewrite rules and request header rewrites
+    #[arg(long, value_name = "FILE")]
+    rewrite_rules_yaml: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +185,63 @@ struct CrlServerConfig {
     listen_addr: SocketAddr,
     path: String,
     response_body: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+struct RewriteRule {
+    from_host: String,
+    to_host: String,
+    header_overrides: Vec<(HeaderName, HeaderValue)>,
+    header_rewrites: Vec<HeaderValueRewriteRule>,
+}
+
+#[derive(Debug, Clone)]
+struct HeaderValueRewriteRule {
+    name: HeaderName,
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Clone)]
+struct RewriteConfig {
+    rules: Vec<RewriteRule>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct RewriteConfigFile {
+    #[serde(default, rename = "rewrite_rules")]
+    rules: Vec<RewriteRuleFile>,
+
+    #[serde(default, rename = "REWRITE_FROM_OPENAI_HOST")]
+    legacy_from_host: Option<String>,
+
+    #[serde(default, rename = "REWRITE_TO_MOONSHOT_HOST")]
+    legacy_to_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RewriteRuleFile {
+    from_host: String,
+    to_host: String,
+
+    #[serde(default)]
+    headers: HeaderRewriteFile,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct HeaderRewriteFile {
+    #[serde(default, alias = "overwrite", alias = "override")]
+    set: HashMap<String, String>,
+
+    #[serde(default)]
+    rewrite: Vec<HeaderValueRewriteRuleFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct HeaderValueRewriteRuleFile {
+    name: String,
+    from: String,
+    to: String,
 }
 
 enum UpstreamSender {
@@ -359,16 +421,119 @@ fn host_header_has_explicit_port(host: &str) -> bool {
     false
 }
 
-fn rewrite_upstream_target(target: &ParsedTarget) -> ParsedTarget {
-    if target.host.eq_ignore_ascii_case(REWRITE_FROM_OPENAI_HOST) {
-        ParsedTarget {
-            authority: format!("{REWRITE_TO_MOONSHOT_HOST}:{}", target.port),
-            host: REWRITE_TO_MOONSHOT_HOST.to_string(),
-            port: target.port,
-            path_and_query: target.path_and_query.clone(),
+impl RewriteConfig {
+    fn default_rules() -> Self {
+        Self {
+            rules: vec![RewriteRule {
+                from_host: REWRITE_FROM_OPENAI_HOST.to_string(),
+                to_host: REWRITE_TO_MOONSHOT_HOST.to_string(),
+                header_overrides: Vec::new(),
+                header_rewrites: Vec::new(),
+            }],
         }
-    } else {
-        target.clone()
+    }
+
+    fn from_args(args: &SimpleProxyArgs) -> io::Result<Self> {
+        let Some(path) = args.rewrite_rules_yaml.as_deref() else {
+            return Ok(Self::default_rules());
+        };
+        let raw = fs::read_to_string(path)
+            .map_err(|err| io::Error::new(err.kind(), format!("failed to read rewrite YAML `{}`: {err}", path.display())))?;
+        let file: RewriteConfigFile =
+            serde_yaml::from_str(&raw).map_err(|err| to_io_error(format!("failed to parse rewrite YAML `{}`: {err}", path.display())))?;
+        Self::from_file(file)
+    }
+
+    fn from_file(file: RewriteConfigFile) -> io::Result<Self> {
+        let mut rules = Vec::new();
+        for (idx, item) in file.rules.into_iter().enumerate() {
+            rules.push(Self::build_rule(item).map_err(|err| to_io_error(format!("invalid rewrite_rules[{idx}]: {err}")))?);
+        }
+
+        if let (Some(from_host), Some(to_host)) = (file.legacy_from_host, file.legacy_to_host) {
+            rules.push(RewriteRule {
+                from_host,
+                to_host,
+                header_overrides: Vec::new(),
+                header_rewrites: Vec::new(),
+            });
+        }
+
+        if rules.is_empty() {
+            return Ok(Self::default_rules());
+        }
+
+        Ok(Self { rules })
+    }
+
+    fn build_rule(raw: RewriteRuleFile) -> io::Result<RewriteRule> {
+        let mut header_overrides = Vec::with_capacity(raw.headers.set.len());
+        for (name, value) in raw.headers.set {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(to_io_error)?;
+            let value = HeaderValue::from_str(&value).map_err(to_io_error)?;
+            header_overrides.push((name, value));
+        }
+
+        let mut header_rewrites = Vec::with_capacity(raw.headers.rewrite.len());
+        for item in raw.headers.rewrite {
+            let name = HeaderName::from_bytes(item.name.as_bytes()).map_err(to_io_error)?;
+            header_rewrites.push(HeaderValueRewriteRule {
+                name,
+                from: item.from,
+                to: item.to,
+            });
+        }
+
+        Ok(RewriteRule {
+            from_host: raw.from_host,
+            to_host: raw.to_host,
+            header_overrides,
+            header_rewrites,
+        })
+    }
+
+    fn rewrite_upstream_target<'a>(&'a self, target: &ParsedTarget) -> (ParsedTarget, Option<&'a RewriteRule>) {
+        if let Some(rule) = self.rules.iter().find(|rule| target.host.eq_ignore_ascii_case(&rule.from_host)) {
+            return (
+                ParsedTarget {
+                    authority: format!("{}:{}", rule.to_host, target.port),
+                    host: rule.to_host.clone(),
+                    port: target.port,
+                    path_and_query: target.path_and_query.clone(),
+                },
+                Some(rule),
+            );
+        }
+        (target.clone(), None)
+    }
+
+    fn apply_request_header_rules(&self, headers: &mut HeaderMap, rule: Option<&RewriteRule>) -> io::Result<()> {
+        let Some(rule) = rule else {
+            return Ok(());
+        };
+
+        for rewrite in &rule.header_rewrites {
+            let mut new_values = Vec::new();
+            for value in headers.get_all(&rewrite.name) {
+                let Ok(raw) = value.to_str() else {
+                    continue;
+                };
+                let replaced = raw.replace(&rewrite.from, &rewrite.to);
+                new_values.push(HeaderValue::from_str(&replaced).map_err(to_io_error)?);
+            }
+            if !new_values.is_empty() {
+                headers.remove(&rewrite.name);
+                for value in new_values {
+                    headers.append(rewrite.name.clone(), value);
+                }
+            }
+        }
+
+        for (name, value) in &rule.header_overrides {
+            headers.insert(name.clone(), value.clone());
+        }
+
+        Ok(())
     }
 }
 
@@ -850,11 +1015,12 @@ async fn handle_client_request(
     req: Request<Incoming>,
     client_addr: SocketAddr,
     mitm: Option<Arc<MitmConfig>>,
+    rewrite_config: Arc<RewriteConfig>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let result = if req.method() == Method::CONNECT {
-        handle_connect(req, client_addr, mitm).await
+        handle_connect(req, client_addr, mitm, rewrite_config).await
     } else {
-        handle_plain_http(req, client_addr).await
+        handle_plain_http(req, client_addr, rewrite_config).await
     };
 
     Ok(match result {
@@ -866,8 +1032,16 @@ async fn handle_client_request(
     })
 }
 
-async fn handle_plain_http(req: Request<Incoming>, client_addr: SocketAddr) -> io::Result<Response<ProxyBody>> {
-    let target = parse_non_connect_target(&req)?;
+async fn handle_plain_http(
+    req: Request<Incoming>,
+    client_addr: SocketAddr,
+    rewrite_config: Arc<RewriteConfig>,
+) -> io::Result<Response<ProxyBody>> {
+    let parsed_target = parse_non_connect_target(&req)?;
+    let (target, matched_rule) = rewrite_config.rewrite_upstream_target(&parsed_target);
+    if target.host != parsed_target.host {
+        log::info!("{client_addr} rewrite upstream host: {} -> {}", parsed_target.host, target.host);
+    }
     let snapshot = Arc::new(snapshot_request(&req, target.clone()));
     log_request(client_addr, &snapshot, false);
 
@@ -883,6 +1057,7 @@ async fn handle_plain_http(req: Request<Incoming>, client_addr: SocketAddr) -> i
 
     let (mut parts, body) = req.into_parts();
     apply_origin_form_and_strip(&mut parts, &target)?;
+    rewrite_config.apply_request_header_rules(&mut parts.headers, matched_rule)?;
     let body = tee_body(
         body,
         LogLabel {
@@ -896,14 +1071,19 @@ async fn handle_plain_http(req: Request<Incoming>, client_addr: SocketAddr) -> i
     Ok(response.map(|body| body.boxed()))
 }
 
-async fn handle_connect(req: Request<Incoming>, client_addr: SocketAddr, mitm: Option<Arc<MitmConfig>>) -> io::Result<Response<ProxyBody>> {
+async fn handle_connect(
+    req: Request<Incoming>,
+    client_addr: SocketAddr,
+    mitm: Option<Arc<MitmConfig>>,
+    rewrite_config: Arc<RewriteConfig>,
+) -> io::Result<Response<ProxyBody>> {
     let target = parse_connect_target(&req)?;
     let snapshot = snapshot_request(&req, target.clone());
     log_request(client_addr, &snapshot, true);
 
     let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
-        if let Err(err) = handle_connect_upgrade(on_upgrade, client_addr, target, mitm).await {
+        if let Err(err) = handle_connect_upgrade(on_upgrade, client_addr, target, mitm, rewrite_config).await {
             log::warn!("{client_addr} CONNECT tunnel error: {err}");
         }
     });
@@ -918,6 +1098,7 @@ async fn handle_connect_upgrade(
     client_addr: SocketAddr,
     target: ParsedTarget,
     mitm: Option<Arc<MitmConfig>>,
+    rewrite_config: Arc<RewriteConfig>,
 ) -> io::Result<()> {
     let upgraded = on_upgrade.await.map_err(to_io_error)?;
     let upgraded = TokioIo::new(upgraded);
@@ -953,7 +1134,7 @@ async fn handle_connect_upgrade(
         return tunnel_bidirectional(client_io, &target).await;
     }
 
-    handle_connect_mitm(client_io, client_addr, target, mitm).await
+    handle_connect_mitm(client_io, client_addr, target, mitm, rewrite_config).await
 }
 
 async fn tunnel_bidirectional<S>(mut client_io: S, target: &ParsedTarget) -> io::Result<()>
@@ -965,7 +1146,13 @@ where
     Ok(())
 }
 
-async fn handle_connect_mitm<S>(client_stream: S, client_addr: SocketAddr, target: ParsedTarget, mitm: Arc<MitmConfig>) -> io::Result<()>
+async fn handle_connect_mitm<S>(
+    client_stream: S,
+    client_addr: SocketAddr,
+    target: ParsedTarget,
+    mitm: Arc<MitmConfig>,
+    rewrite_config: Arc<RewriteConfig>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -977,18 +1164,12 @@ where
         return serve_mock_json_over_tls(client_tls, client_addr, target).await;
     }
 
-    let upstream_target = rewrite_upstream_target(&target);
+    let (upstream_target, _) = rewrite_config.rewrite_upstream_target(&target);
     if upstream_target.host != target.host {
-        log::info!(
-            "{client_addr} rewrite upstream host: {} -> {}",
-            target.host,
-            upstream_target.host
-        );
+        log::info!("{client_addr} rewrite upstream host: {} -> {}", target.host, upstream_target.host);
     }
 
-    let upstream_tls = mitm
-        .connect_upstream_tls(&upstream_target.host, upstream_target.port)
-        .await?;
+    let upstream_tls = mitm.connect_upstream_tls(&upstream_target.host, upstream_target.port).await?;
     let upstream_h2 = upstream_tls.get_ref().1.alpn_protocol().map(|alpn| alpn == b"h2").unwrap_or(false);
 
     let sender = if upstream_h2 {
@@ -1019,7 +1200,8 @@ where
     let service = service_fn(move |req| {
         let sender = sender.clone();
         let tunnel_target = tunnel_target.clone();
-        async move { handle_mitm_request(req, client_addr, tunnel_target, sender).await }
+        let rewrite_config = rewrite_config.clone();
+        async move { handle_mitm_request(req, client_addr, tunnel_target, sender, rewrite_config).await }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     builder
@@ -1034,16 +1216,13 @@ async fn handle_mitm_request(
     client_addr: SocketAddr,
     tunnel_target: ParsedTarget,
     sender: Arc<tokio::sync::Mutex<UpstreamSender>>,
+    rewrite_config: Arc<RewriteConfig>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let result = async {
         let parsed_target = parse_tunnel_request_target(&req, &tunnel_target);
-        let target = rewrite_upstream_target(&parsed_target);
+        let (target, matched_rule) = rewrite_config.rewrite_upstream_target(&parsed_target);
         if target.host != parsed_target.host {
-            log::info!(
-                "{client_addr} rewrite request host: {} -> {}",
-                parsed_target.host,
-                target.host
-            );
+            log::info!("{client_addr} rewrite request host: {} -> {}", parsed_target.host, target.host);
         }
         let snapshot = Arc::new(snapshot_request(&req, target.clone()));
         log_request(client_addr, &snapshot, true);
@@ -1054,6 +1233,7 @@ async fn handle_mitm_request(
         };
         let (mut parts, body) = req.into_parts();
         apply_upstream_request_target_and_strip(&mut parts, &target, upstream_protocol)?;
+        rewrite_config.apply_request_header_rules(&mut parts.headers, matched_rule)?;
         if let Some(host) = parts.headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
             log::info!("{client_addr} upstream host header: {host}");
         }
@@ -1208,8 +1388,13 @@ fn handle_crl_request(req: Request<Incoming>, path: &str, body: &[u8]) -> Respon
     response
 }
 
-async fn serve_connection(stream: TcpStream, client_addr: SocketAddr, mitm: Option<Arc<MitmConfig>>) -> io::Result<()> {
-    let service = service_fn(move |req| handle_client_request(req, client_addr, mitm.clone()));
+async fn serve_connection(
+    stream: TcpStream,
+    client_addr: SocketAddr,
+    mitm: Option<Arc<MitmConfig>>,
+    rewrite_config: Arc<RewriteConfig>,
+) -> io::Result<()> {
+    let service = service_fn(move |req| handle_client_request(req, client_addr, mitm.clone(), rewrite_config.clone()));
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     builder
         .serve_connection_with_upgrades(TokioIo::new(stream), service)
@@ -1221,6 +1406,7 @@ async fn serve_connection(stream: TcpStream, client_addr: SocketAddr, mitm: Opti
 async fn run(
     args: SimpleProxyArgs,
     mitm: Option<Arc<MitmConfig>>,
+    rewrite_config: Arc<RewriteConfig>,
     crl_server: Option<CrlServerConfig>,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> io::Result<()> {
@@ -1248,8 +1434,9 @@ async fn run(
             _ = shutdown_token.cancelled() => break,
         };
         let mitm = mitm.clone();
+        let rewrite_config = rewrite_config.clone();
         tokio::spawn(async move {
-            if let Err(err) = serve_connection(stream, client_addr, mitm).await {
+            if let Err(err) = serve_connection(stream, client_addr, mitm, rewrite_config).await {
                 log::debug!("{client_addr} connection closed with error: {err}");
             }
         });
@@ -1276,6 +1463,8 @@ async fn main_async(args: SimpleProxyArgs) -> Result<(), BoxError> {
     }
 
     let mitm = MitmConfig::from_args(&args)?;
+    let rewrite_config = Arc::new(RewriteConfig::from_args(&args)?);
+    log::info!("loaded {} rewrite rule(s)", rewrite_config.rules.len());
     let crl_server = if let Some(mitm) = &mitm {
         Some(CrlServerConfig {
             listen_addr: args.crl_listen_addr,
@@ -1286,7 +1475,7 @@ async fn main_async(args: SimpleProxyArgs) -> Result<(), BoxError> {
         None
     };
     let shutdown_token = tokio_util::sync::CancellationToken::new();
-    let main_loop_handle = tokio::spawn(run(args, mitm, crl_server, shutdown_token.clone()));
+    let main_loop_handle = tokio::spawn(run(args, mitm, rewrite_config, crl_server, shutdown_token.clone()));
 
     let ctrlc_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ctrlc_fired_clone = ctrlc_fired.clone();
@@ -1318,11 +1507,11 @@ fn main() -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ParsedTarget, UpstreamProtocol, apply_origin_form_and_strip, apply_upstream_request_target_and_strip,
-        parse_non_connect_target, parse_tunnel_request_target, rewrite_upstream_target,
+        HeaderRewriteFile, HeaderValueRewriteRuleFile, ParsedTarget, RewriteConfig, RewriteConfigFile, RewriteRuleFile, UpstreamProtocol,
+        apply_origin_form_and_strip, apply_upstream_request_target_and_strip, parse_non_connect_target, parse_tunnel_request_target,
     };
     use bytes::Bytes;
-    use http::Request;
+    use http::{HeaderMap, HeaderValue, Request};
     use http_body_util::Empty;
 
     #[test]
@@ -1379,7 +1568,8 @@ mod tests {
             port: 443,
             path_and_query: "/v1/models".to_string(),
         };
-        let rewritten = rewrite_upstream_target(&target);
+        let config = RewriteConfig::default_rules();
+        let (rewritten, _) = config.rewrite_upstream_target(&target);
 
         assert_eq!(rewritten.host, "api.moonshot.cn");
         assert_eq!(rewritten.authority, "api.moonshot.cn:443");
@@ -1394,10 +1584,12 @@ mod tests {
             port: 443,
             path_and_query: "/".to_string(),
         };
-        let rewritten = rewrite_upstream_target(&target);
+        let config = RewriteConfig::default_rules();
+        let (rewritten, rule) = config.rewrite_upstream_target(&target);
 
         assert_eq!(rewritten.host, "example.com");
         assert_eq!(rewritten.authority, "example.com:443");
+        assert!(rule.is_none());
     }
 
     #[test]
@@ -1420,5 +1612,71 @@ mod tests {
         assert_eq!(parsed.host, "api.openai.com");
         assert_eq!(parsed.port, 443);
         assert_eq!(parsed.authority, "api.openai.com:443");
+    }
+
+    #[test]
+    fn supports_multiple_rewrite_rules_from_yaml_shape() {
+        let cfg = RewriteConfig::from_file(RewriteConfigFile {
+            rules: vec![
+                RewriteRuleFile {
+                    from_host: "a.com".to_string(),
+                    to_host: "b.com".to_string(),
+                    headers: HeaderRewriteFile::default(),
+                },
+                RewriteRuleFile {
+                    from_host: "x.com".to_string(),
+                    to_host: "y.com".to_string(),
+                    headers: HeaderRewriteFile::default(),
+                },
+            ],
+            legacy_from_host: None,
+            legacy_to_host: None,
+        })
+        .unwrap();
+
+        let target = ParsedTarget {
+            authority: "x.com:443".to_string(),
+            host: "x.com".to_string(),
+            port: 443,
+            path_and_query: "/".to_string(),
+        };
+        let (rewritten, _) = cfg.rewrite_upstream_target(&target);
+        assert_eq!(rewritten.host, "y.com");
+    }
+
+    #[test]
+    fn rewrites_and_overrides_headers() {
+        let cfg = RewriteConfig::from_file(RewriteConfigFile {
+            rules: vec![RewriteRuleFile {
+                from_host: "api.openai.com".to_string(),
+                to_host: "api.moonshot.cn".to_string(),
+                headers: HeaderRewriteFile {
+                    set: [("x-fixed".to_string(), "fixed".to_string())].into_iter().collect(),
+                    rewrite: vec![HeaderValueRewriteRuleFile {
+                        name: "authorization".to_string(),
+                        from: "sk-".to_string(),
+                        to: "mk-".to_string(),
+                    }],
+                },
+            }],
+            legacy_from_host: None,
+            legacy_to_host: None,
+        })
+        .unwrap();
+
+        let target = ParsedTarget {
+            authority: "api.openai.com:443".to_string(),
+            host: "api.openai.com".to_string(),
+            port: 443,
+            path_and_query: "/".to_string(),
+        };
+        let (_rewritten, rule) = cfg.rewrite_upstream_target(&target);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer sk-123"));
+
+        cfg.apply_request_header_rules(&mut headers, rule).unwrap();
+
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer mk-123");
+        assert_eq!(headers.get("x-fixed").unwrap(), "fixed");
     }
 }

@@ -1,0 +1,16 @@
+rewrite_rules:
+  - from_host: api.openai.com
+    to_host: api.moonshot.cn
+    headers:
+      rewrite:
+        - name: authorization
+          from: "sk-"
+          to: "mk-"
+      set:
+        x-proxy-tag: simple-proxy
+
+  - from_host: example-openai.local
+    to_host: example-moonshot.local
+    headers:
+      set:
+        host: example-moonshot.local
