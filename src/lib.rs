@@ -110,7 +110,7 @@ struct SocketQueue {
 struct SessionRoute {
     action: RuleAction,
     reason: String,
-    connect_addr: Option<SocketAddr>,
+    connect_targets: Vec<SocketAddr>,
     connect_mode: ConnectMode,
 }
 
@@ -214,7 +214,7 @@ async fn build_session_route(
         return Ok(SessionRoute {
             action: RuleAction::Direct,
             reason: decision.reason,
-            connect_addr: Some(info.dst),
+            connect_targets: vec![info.dst],
             connect_mode: ConnectMode::System,
         });
     }
@@ -223,24 +223,24 @@ async fn build_session_route(
         return Ok(SessionRoute {
             action: RuleAction::Proxy,
             reason: decision.reason,
-            connect_addr: None,
+            connect_targets: Vec::new(),
             connect_mode: ConnectMode::System,
         });
     }
 
-    let connect_addr = if virtual_dns_pool.contains(&info.dst.ip()) {
+    let connect_targets = if virtual_dns_pool.contains(&info.dst.ip()) {
         let domain_name = domain_name.ok_or("missing domain name for direct virtual-dns session")?;
         let resolver = direct_resolver.ok_or("direct DNS resolver is not available for virtual-dns direct traffic")?;
-        let ip = resolver.resolve_ipv4(domain_name).await?;
-        SocketAddr::new(ip, info.dst.port())
+        let ips = resolver.resolve_ipv4_candidates(domain_name).await?;
+        ips.into_iter().map(|ip| SocketAddr::new(ip, info.dst.port())).collect()
     } else {
-        info.dst
+        vec![info.dst]
     };
 
     Ok(SessionRoute {
         action: RuleAction::Direct,
         reason: decision.reason,
-        connect_addr: Some(connect_addr),
+        connect_targets,
         connect_mode: ConnectMode::Direct,
     })
 }
@@ -451,25 +451,36 @@ where
                 )
                 .await?;
                 log::info!(
-                    "{} route action={} rule={} connect_addr={:?}",
+                    "{} route action={} rule={} connect_targets={:?}",
                     info,
                     session_route.action,
                     session_route.reason,
-                    session_route.connect_addr
+                    session_route.connect_targets
                 );
                 let handler_mgr = if session_route.action == RuleAction::Direct {
                     direct_mgr.clone()
                 } else {
                     proxy_mgr.clone()
                 };
+                let connect_addr = session_route.connect_targets.first().copied();
                 let proxy_handler = handler_mgr
-                    .new_proxy_handler(info, domain_name, false, session_route.connect_addr)
+                    .new_proxy_handler(info, domain_name, false, connect_addr)
                     .await?;
                 let socket_queue = socket_queue.clone();
                 let direct_factory_for_task = direct_factory.clone();
                 let connect_mode = session_route.connect_mode;
+                let connect_targets = session_route.connect_targets.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, socket_queue, connect_mode, direct_factory_for_task).await {
+                    if let Err(err) = handle_tcp_session(
+                        tcp,
+                        proxy_handler,
+                        socket_queue,
+                        connect_mode,
+                        connect_targets,
+                        direct_factory_for_task,
+                    )
+                    .await
+                    {
                         log::error!("{info} error \"{err}\"");
                     }
                     log::trace!("Session count {}", task_count.fetch_sub(1, Relaxed).saturating_sub(1));
@@ -532,16 +543,20 @@ where
                 )
                 .await?;
                 log::info!(
-                    "{} route action={} rule={} connect_addr={:?}",
+                    "{} route action={} rule={} connect_targets={:?}",
                     info,
                     session_route.action,
                     session_route.reason,
-                    session_route.connect_addr
+                    session_route.connect_targets
                 );
                 if session_route.action == RuleAction::Direct {
                     let socket_queue = socket_queue.clone();
                     let direct_factory_for_task = direct_factory.clone();
-                    let connect_addr = session_route.connect_addr.ok_or("missing direct UDP target")?;
+                    let connect_addr = session_route
+                        .connect_targets
+                        .first()
+                        .copied()
+                        .ok_or("missing direct UDP target")?;
                     let connect_mode = session_route.connect_mode;
                     tokio::spawn(async move {
                         if let Err(err) =
@@ -654,6 +669,7 @@ async fn handle_tcp_session(
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
     socket_queue: Option<Arc<SocketQueue>>,
     connect_mode: ConnectMode,
+    connect_targets: Vec<SocketAddr>,
     direct_factory: Option<Arc<DirectSocketFactory>>,
 ) -> crate::Result<()> {
     let (session_info, server_addr) = {
@@ -662,7 +678,26 @@ async fn handle_tcp_session(
         (handler.get_session_info(), handler.get_server_addr())
     };
 
-    let mut server = create_tcp_stream(&socket_queue, server_addr, connect_mode, direct_factory.as_deref()).await?;
+    let mut connect_errors = Vec::new();
+    let targets = if connect_targets.is_empty() {
+        vec![server_addr]
+    } else {
+        connect_targets
+    };
+
+    let mut server = loop {
+        let Some(target) = targets.get(connect_errors.len()).copied() else {
+            let detail = connect_errors.join("; ");
+            return Err(format!("failed to connect to all candidate targets: {detail}").into());
+        };
+        match create_tcp_stream(&socket_queue, target, connect_mode, direct_factory.as_deref()).await {
+            Ok(stream) => break stream,
+            Err(err) => {
+                connect_errors.push(format!("{target}: {err}"));
+                continue;
+            }
+        }
+    };
 
     log::info!("Beginning {session_info}");
 

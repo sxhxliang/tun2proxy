@@ -128,7 +128,7 @@ impl DirectSocketFactory {
 
 #[derive(Debug)]
 struct CacheEntry {
-    ip: IpAddr,
+    ips: Vec<IpAddr>,
     expires_at: Instant,
 }
 
@@ -137,6 +137,7 @@ pub struct DirectDnsResolver {
     factory: DirectSocketFactory,
     servers: Vec<SocketAddr>,
     cache: Mutex<HashMap<String, CacheEntry>>,
+    rr_cursor: Mutex<HashMap<String, usize>>,
     next_id: AtomicU16,
 }
 
@@ -158,24 +159,31 @@ impl DirectDnsResolver {
             factory,
             servers,
             cache: Mutex::new(HashMap::new()),
+            rr_cursor: Mutex::new(HashMap::new()),
             next_id: AtomicU16::new(1),
         })
     }
 
-    pub async fn resolve_ipv4(&self, domain_name: &str) -> Result<IpAddr> {
+    pub async fn resolve_ipv4_candidates(&self, domain_name: &str) -> Result<Vec<IpAddr>> {
         let domain_name = normalize_domain(domain_name);
-        if let Some(ip) = self.lookup_cache(&domain_name).await {
-            return Ok(ip);
+        if let Some(ips) = self.lookup_cache(&domain_name).await {
+            return Ok(self.rotate_candidates(&domain_name, &ips).await);
         }
 
         let query = build_dns_query(self.next_id.fetch_add(1, Ordering::Relaxed), &domain_name)?;
         let mut last_error = None;
         for server in &self.servers {
             match self.resolve_server(&query, *server).await {
-                Ok(ip) => {
-                    self.store_cache(domain_name.clone(), ip).await;
-                    log::debug!("Direct DNS query: {} -> {} via {}", domain_name, ip, server);
-                    return Ok(ip);
+                Ok(ips) => {
+                    let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4()).collect();
+                    if ips.is_empty() {
+                        last_error = Some(Error::from("no IPv4 address in DNS response"));
+                        continue;
+                    }
+                    self.store_cache(domain_name.clone(), ips.clone()).await;
+                    let ordered = self.rotate_candidates(&domain_name, &ips).await;
+                    log::debug!("Direct DNS query: {} -> {:?} via {}", domain_name, ordered, server);
+                    return Ok(ordered);
                 }
                 Err(err) => last_error = Some(err),
             }
@@ -184,10 +192,10 @@ impl DirectDnsResolver {
         Err(last_error.unwrap_or_else(|| Error::from("direct DNS resolution failed")))
     }
 
-    async fn lookup_cache(&self, domain_name: &str) -> Option<IpAddr> {
+    async fn lookup_cache(&self, domain_name: &str) -> Option<Vec<IpAddr>> {
         let mut cache = self.cache.lock().await;
         match cache.get(domain_name) {
-            Some(entry) if entry.expires_at > Instant::now() => Some(entry.ip),
+            Some(entry) if entry.expires_at > Instant::now() => Some(entry.ips.clone()),
             Some(_) => {
                 cache.remove(domain_name);
                 None
@@ -196,25 +204,25 @@ impl DirectDnsResolver {
         }
     }
 
-    async fn store_cache(&self, domain_name: String, ip: IpAddr) {
+    async fn store_cache(&self, domain_name: String, ips: Vec<IpAddr>) {
         let mut cache = self.cache.lock().await;
         cache.insert(
             domain_name,
             CacheEntry {
-                ip,
+                ips,
                 expires_at: Instant::now() + Duration::from_secs(60),
             },
         );
     }
 
-    async fn resolve_server(&self, query: &[u8], server: SocketAddr) -> Result<IpAddr> {
+    async fn resolve_server(&self, query: &[u8], server: SocketAddr) -> Result<Vec<IpAddr>> {
         match self.resolve_via_udp(query, server).await {
-            Ok(ip) => Ok(ip),
+            Ok(ips) => Ok(ips),
             Err(_) => self.resolve_via_tcp(query, server).await,
         }
     }
 
-    async fn resolve_via_udp(&self, query: &[u8], server: SocketAddr) -> Result<IpAddr> {
+    async fn resolve_via_udp(&self, query: &[u8], server: SocketAddr) -> Result<Vec<IpAddr>> {
         let mut stream = self.factory.connect_udp(server).await?;
         stream.write_all(query).await?;
         let mut buf = [0_u8; 4096];
@@ -224,7 +232,7 @@ impl DirectDnsResolver {
         parse_dns_response(&buf[..len])
     }
 
-    async fn resolve_via_tcp(&self, query: &[u8], server: SocketAddr) -> Result<IpAddr> {
+    async fn resolve_via_tcp(&self, query: &[u8], server: SocketAddr) -> Result<Vec<IpAddr>> {
         let mut stream = self.factory.connect_tcp(server).await?;
         let len = u16::try_from(query.len())?;
         stream.write_all(&len.to_be_bytes()).await?;
@@ -241,6 +249,21 @@ impl DirectDnsResolver {
             .map_err(|_| Error::from("direct DNS TCP response timed out"))??;
         parse_dns_response(&payload)
     }
+
+    async fn rotate_candidates(&self, domain_name: &str, ips: &[IpAddr]) -> Vec<IpAddr> {
+        if ips.len() <= 1 {
+            return ips.to_vec();
+        }
+        let mut cursor = self.rr_cursor.lock().await;
+        let start = cursor.entry(domain_name.to_string()).or_insert(0);
+        let offset = *start % ips.len();
+        *start = (*start + 1) % ips.len();
+
+        let mut ordered = Vec::with_capacity(ips.len());
+        ordered.extend_from_slice(&ips[offset..]);
+        ordered.extend_from_slice(&ips[..offset]);
+        ordered
+    }
 }
 
 fn build_dns_query(id: u16, domain_name: &str) -> Result<Vec<u8>> {
@@ -251,9 +274,9 @@ fn build_dns_query(id: u16, domain_name: &str) -> Result<Vec<u8>> {
     Ok(message.to_vec()?)
 }
 
-fn parse_dns_response(data: &[u8]) -> Result<IpAddr> {
+fn parse_dns_response(data: &[u8]) -> Result<Vec<IpAddr>> {
     let message = dns::parse_data_to_dns_message(data, false)?;
-    dns::extract_ipaddr_from_dns_message(&message).map_err(Error::from)
+    dns::extract_ipaddrs_from_dns_message(&message).map_err(Error::from)
 }
 
 #[cfg(target_os = "windows")]
